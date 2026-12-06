@@ -5,7 +5,6 @@ use candle_nn::{
 };
 use serde::Deserialize;
 
-use core::f32;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -104,7 +103,14 @@ impl ModernBertAttention {
         })
     }
 
-    fn forward(&self, hidden_states: &Tensor, attention_mask: &Tensor) -> Result<Tensor> {
+    fn forward(
+        &self,
+        hidden_states: &Tensor,
+        attention_mask: &Tensor,
+        local_half_window: Option<usize>,
+        pad_bias_1d: Option<&Tensor>,
+        local_rel_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let xs = hidden_states.clone();
         let (b, seq_len, d) = xs.dims3()?;
         let qkv = xs
@@ -127,12 +133,17 @@ impl ModernBertAttention {
         let scale = (self.attention_head_size as f64).powf(-0.5);
         let q = (q * scale)?;
 
-        let att = q.matmul(&k.transpose(D::Minus2, D::Minus1)?)?;
-
-        let att = att.broadcast_add(attention_mask)?;
-        let att = softmax(&att, D::Minus1)?;
-
-        let xs = att.matmul(&v)?;
+        let xs = match (local_half_window, pad_bias_1d, local_rel_mask) {
+            (Some(w), Some(pad_bias), Some(rel_mask)) if w > 0 && seq_len > 3 * w => {
+                chunked_sliding_window_attention(&q, &k, &v, pad_bias, rel_mask, w)?
+            },
+            _ => {
+                let att = q.matmul(&k.transpose(D::Minus2, D::Minus1)?)?;
+                let att = att.broadcast_add(attention_mask)?;
+                let att = softmax(&att, D::Minus1)?;
+                att.matmul(&v)?
+            },
+        };
 
         let xs = xs.transpose(1, 2)?.reshape((b, seq_len, d))?;
         let xs = xs.apply(&self.proj)?;
@@ -140,6 +151,67 @@ impl ModernBertAttention {
 
         Ok(xs)
     }
+}
+
+/// Exact chunked sliding-window attention in O(N * 3*half_w) time and memory.
+/// Every query in chunk `c` (`[c*w .. (c+1)*w)`) can only attend within `±w`,
+/// so its keys/values lie entirely inside `[max(0, c*w - w) .. min(N, (c+2)*w))`.
+fn chunked_sliding_window_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    pad_bias_1d: &Tensor,
+    interior_rel_mask: &Tensor,
+    w: usize,
+) -> Result<Tensor> {
+    let (b, h, seq_len, head_dim) = q.dims4()?;
+    let n_chunks = seq_len.div_ceil(w);
+    let mut outs = Vec::with_capacity(n_chunks);
+
+    for c in 0..n_chunks {
+        let q_start = c * w;
+        let q_end = (q_start + w).min(seq_len);
+        let q_len = q_end - q_start;
+
+        let k_start = q_start.saturating_sub(w);
+        let k_end = (q_end + w).min(seq_len);
+        let k_len = k_end - k_start;
+
+        let qc = q.narrow(2, q_start, q_len)?.contiguous()?;
+        let kc = k.narrow(2, k_start, k_len)?.contiguous()?;
+        let vc = v.narrow(2, k_start, k_len)?.contiguous()?;
+
+        let att = qc.matmul(&kc.transpose(D::Minus2, D::Minus1)?)?;
+        let pb = pad_bias_1d.narrow(3, k_start, k_len)?;
+
+        let q_offset_in_k = q_start - k_start;
+        let m_col_start = w - q_offset_in_k;
+        let rel = interior_rel_mask
+            .narrow(2, 0, q_len)?
+            .narrow(3, m_col_start, k_len)?;
+
+        let att = att.broadcast_add(&pb)?.broadcast_add(&rel)?;
+        let att = softmax(&att, D::Minus1)?;
+        outs.push(att.matmul(&vc)?);
+    }
+
+    let refs: Vec<&Tensor> = outs.iter().collect();
+    Tensor::cat(&refs, 2)?.reshape((b, h, seq_len, head_dim))
+}
+
+/// Precompute the fixed (1, 1, w, 3*w) relative-distance mask for chunked sliding-window attention.
+fn build_chunked_local_mask(half_w: usize, dtype: DType, device: &Device) -> Result<Tensor> {
+    let kw = 3 * half_w;
+    let mut mask = vec![0.0f32; half_w * kw];
+    for i in 0..half_w {
+        let qi = (half_w + i) as i32;
+        for j in 0..kw {
+            if (j as i32 - qi).abs() > half_w as i32 {
+                mask[i * kw + j] = f32::NEG_INFINITY;
+            }
+        }
+    }
+    Tensor::from_slice(&mask, (1, 1, half_w, kw), device)?.to_dtype(dtype)
 }
 
 #[derive(Clone)]
@@ -208,7 +280,10 @@ impl ModernBertLayer {
         &self,
         xs: &Tensor,
         global_attention_mask: &Tensor,
-        local_attention_mask: &Tensor,
+        combined_local_mask: Option<&Tensor>,
+        local_half_window: Option<usize>,
+        pad_bias_1d: Option<&Tensor>,
+        local_rel_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
         let residual = xs.clone();
         let mut xs = xs.clone();
@@ -216,12 +291,17 @@ impl ModernBertLayer {
             xs = xs.apply(norm)?;
         }
 
-        let attention_mask = if self.uses_local_attention {
-            &global_attention_mask.broadcast_add(local_attention_mask)?
+        let (attention_mask, hw, pb, rel) = if self.uses_local_attention {
+            (
+                combined_local_mask.unwrap_or(global_attention_mask),
+                local_half_window,
+                pad_bias_1d,
+                local_rel_mask,
+            )
         } else {
-            global_attention_mask
+            (global_attention_mask, None, None, None)
         };
-        let xs = self.attn.forward(&xs, attention_mask)?;
+        let xs = self.attn.forward(&xs, attention_mask, hw, pb, rel)?;
         let xs = (xs + residual)?;
         let mlp_out = xs.apply(&self.mlp_norm)?.apply(&self.mlp)?;
         let xs = (xs + mlp_out)?;
@@ -382,14 +462,39 @@ impl ModernBert {
     }
 
     pub fn forward(&self, xs: &Tensor, mask: &Tensor) -> Result<Tensor> {
-        let seq_len = xs.shape().dims()[1];
-        let global_attention_mask =
-            prepare_4d_attention_mask(mask, DType::F32, None)?.to_device(xs.device())?;
-        let local_attention_mask =
-            get_local_attention_mask(seq_len, self.local_attention_size / 2, xs.device())?;
+        let (bsz, seq_len) = xs.dims2()?;
         let mut xs = xs.apply(&self.word_embeddings)?.apply(&self.norm)?;
+        let dtype = xs.dtype();
+        let dev = xs.device();
+
+        let global_attention_mask = prepare_4d_attention_mask(mask, dtype, None)?.to_device(dev)?;
+        let half_w = self.local_attention_size / 2;
+
+        // For long sequences (seq_len > 3 * half_w), use O(N * 3*half_w) chunked sliding-window
+        // attention; for short sequences, precompute the combined local+global mask once instead of
+        // re-broadcasting it on every local layer.
+        let use_chunked = half_w > 0 && seq_len > 3 * half_w;
+        let (combined_local_mask, pad_bias_1d, local_rel_mask) = if use_chunked {
+            let pad_1d = ((1.0 - mask.to_dtype(dtype)?)? * f32::MIN as f64)?
+                .reshape((bsz, 1, 1, seq_len))?
+                .to_device(dev)?;
+            let rel = build_chunked_local_mask(half_w, dtype, dev)?;
+            (None, Some(pad_1d), Some(rel))
+        } else {
+            let local_mask = get_local_attention_mask(seq_len, half_w, dev)?.to_dtype(dtype)?;
+            let combined = global_attention_mask.broadcast_add(&local_mask)?;
+            (Some(combined), None, None)
+        };
+
         for layer in self.layers.iter() {
-            xs = layer.forward(&xs, &global_attention_mask, &local_attention_mask)?;
+            xs = layer.forward(
+                &xs,
+                &global_attention_mask,
+                combined_local_mask.as_ref(),
+                Some(half_w),
+                pad_bias_1d.as_ref(),
+                local_rel_mask.as_ref(),
+            )?;
         }
         let xs = xs.apply(&self.final_norm)?;
         Ok(xs)
@@ -494,5 +599,60 @@ impl ModernBertForSequenceClassification {
             .forward(&last_hidden_state)?
             .apply(&self.classifier)?;
         Ok(xs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_sliding_window_matches_dense_masked_attention() -> Result<()> {
+        let dev = Device::Cpu;
+        let (b, h, d, half_w) = (2usize, 4usize, 32usize, 64usize);
+
+        for &seq_len in &[193usize, 257, 512] {
+            let q = Tensor::randn(0f32, 0.5, (b, h, seq_len, d), &dev)?;
+            let k = Tensor::randn(0f32, 0.5, (b, h, seq_len, d), &dev)?;
+            let v = Tensor::randn(0f32, 0.5, (b, h, seq_len, d), &dev)?;
+
+            // Mix two different valid lengths in the batch to exercise padding masks.
+            let mut mask_vals = vec![0.0f32; b * seq_len];
+            for i in 0..(seq_len * 9 / 10) {
+                mask_vals[i] = 1.0;
+            }
+            for i in 0..(seq_len * 2 / 3) {
+                mask_vals[seq_len + i] = 1.0;
+            }
+            let mask_2d = Tensor::from_slice(&mask_vals, (b, seq_len), &dev)?;
+
+            let scale = (d as f64).powf(-0.5);
+            let q_s = (&q * scale)?;
+
+            // Reference: dense O(N^2) masked attention.
+            let gmask = prepare_4d_attention_mask(&mask_2d, DType::F32, None)?;
+            let lmask = get_local_attention_mask(seq_len, half_w, &dev)?;
+            let full_mask = gmask.broadcast_add(&lmask)?;
+            let att_ref = q_s
+                .matmul(&k.transpose(D::Minus2, D::Minus1)?)?
+                .broadcast_add(&full_mask)?;
+            let out_ref = softmax(&att_ref, D::Minus1)?.matmul(&v)?;
+
+            // Candidate: O(N * 3*half_w) chunked sliding-window attention.
+            let pad_1d = ((1.0 - &mask_2d)? * f32::MIN as f64)?.reshape((b, 1, 1, seq_len))?;
+            let rel = build_chunked_local_mask(half_w, DType::F32, &dev)?;
+            let out_swa = chunked_sliding_window_attention(&q_s, &k, &v, &pad_1d, &rel, half_w)?;
+
+            let max_err: f32 = (out_ref - out_swa)?
+                .abs()?
+                .flatten_all()?
+                .max(0)?
+                .to_scalar()?;
+            assert!(
+                max_err < 1e-5,
+                "seq_len={seq_len}: chunked SWA diverged from dense reference (max_err={max_err})"
+            );
+        }
+        Ok(())
     }
 }
